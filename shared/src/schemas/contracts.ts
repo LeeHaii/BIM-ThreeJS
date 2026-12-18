@@ -3,6 +3,7 @@ import {
   buildingIdSchema,
   modelIdSchema,
   modelVersionIdSchema,
+  unitBindingSetIdSchema,
   unitIdSchema,
 } from "../domain/ids.js";
 
@@ -44,6 +45,12 @@ export const buildingSummarySchema = z.object({
 export const buildingDetailSchema = buildingSummarySchema.extend({
   features: z.record(z.string(), z.boolean()),
   activeModelVersionId: modelVersionIdSchema.optional(),
+  permissions: z
+    .object({
+      manageUnits: z.boolean(),
+      manageOccupancies: z.boolean(),
+    })
+    .optional(),
 });
 
 export const createBuildingInputSchema = z.object({
@@ -62,11 +69,39 @@ export const unitSummarySchema = z.object({
   unitType: nonEmptyString,
   storeyCode: nonEmptyString,
   status: z.enum(["active", "inactive"]),
-  address: nonEmptyString.optional(),
-  area: z.number().nonnegative().optional(),
-  owner: nonEmptyString.optional(),
-  certificateNumber: nonEmptyString.optional(),
-  ownershipTerm: nonEmptyString.optional(),
+  address: nonEmptyString.nullish().transform((v) => v ?? undefined),
+  area: z
+    .number()
+    .nonnegative()
+    .nullish()
+    .transform((v) => v ?? undefined),
+  owner: nonEmptyString.nullish().transform((v) => v ?? undefined),
+  certificateNumber: nonEmptyString
+    .nullish()
+    .transform((v) => v ?? undefined),
+  ownershipTerm: nonEmptyString.nullish().transform((v) => v ?? undefined),
+});
+
+export const householdUnitSummarySchema = unitSummarySchema.extend({
+  layerId: nonEmptyString.optional(),
+  modelLocalIds: z.array(z.number().int().nonnegative()),
+  globalIds: z.array(nonEmptyString),
+});
+
+export const householdStoreySchema = z.object({
+  code: nonEmptyString,
+  label: nonEmptyString,
+  unitCount: z.number().int().nonnegative(),
+  boundUnitCount: z.number().int().nonnegative(),
+  units: z.array(householdUnitSummarySchema),
+});
+
+export const householdIndexSchema = z.object({
+  buildingId: buildingIdSchema,
+  modelVersionId: modelVersionIdSchema.optional(),
+  bindingSetId: unitBindingSetIdSchema.optional(),
+  coverage: z.number().min(0).max(1),
+  storeys: z.array(householdStoreySchema),
 });
 
 export const createUnitInputSchema = z.object({
@@ -131,7 +166,7 @@ export type AdminOccupancy = z.infer<typeof adminOccupancySchema>;
 
 export const createOccupancyInputSchema = z.object({
   displayName: nonEmptyString,
-  email: z.string().optional(),
+  email: z.email().optional(),
   phone: z.string().optional(),
   citizenId: z.string().optional(),
   dateOfBirth: z.string().optional(),
@@ -146,7 +181,7 @@ export type CreateOccupancyInput = z.infer<typeof createOccupancyInputSchema>;
 
 export const updateOccupancyInputSchema = z.object({
   displayName: nonEmptyString.optional(),
-  email: z.string().nullable().optional(),
+  email: z.email().nullable().optional(),
   phone: z.string().nullable().optional(),
   citizenId: z.string().nullable().optional(),
   dateOfBirth: z.string().nullable().optional(),

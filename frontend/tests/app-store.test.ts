@@ -30,7 +30,11 @@ describe("application reducer", () => {
         features: {},
       },
       manifest: {} as SceneManifestV2,
-      units: [],
+      householdIndex: {
+        buildingId: ALPHA,
+        coverage: 0,
+        storeys: [],
+      },
     });
     expect(result).toBe(loadingBeta);
     expect(result.building.selectedId).toBe(BETA);
@@ -68,6 +72,7 @@ describe("application reducer", () => {
       ...initialState,
       mode: "bim" as const,
       bimSelection: {
+        layerId: "model-main",
         ref: {
           modelVersionId: "32222222-2222-4222-8222-222222222222" as never,
           modelLocalId: 42,
@@ -86,6 +91,61 @@ describe("application reducer", () => {
     expect(result.bimInspection.status).toBe("idle");
   });
 
+  it("merges apartment updates without losing 3D binding metadata", () => {
+    const unit = {
+      id: "a1111111-1111-4111-8111-111111111701" as never,
+      buildingId: ALPHA,
+      code: "A-0701",
+      displayName: "Apartment 0701",
+      unitType: "apartment",
+      storeyCode: "L07",
+      status: "active" as const,
+      owner: "Previous owner",
+      layerId: "layer-ifc-fragments",
+      modelLocalIds: [114970],
+      globalIds: ["ifc-global-id"],
+    };
+    const state = {
+      ...initialState,
+      generation: 4,
+      building: {
+        selectedId: ALPHA,
+        detail: undefined,
+        status: "ready" as const,
+      },
+      units: {
+        ...initialState.units,
+        items: [unit],
+        storeys: [
+          {
+            code: "L07",
+            label: "Floor 07",
+            unitCount: 1,
+            boundUnitCount: 1,
+            units: [unit],
+          },
+        ],
+        selectedId: unit.id,
+      },
+    };
+
+    const result = reduceAppState(state, {
+      type: "HOUSEHOLD_UNIT_UPDATED",
+      generation: 4,
+      unit: {
+        ...unit,
+        displayName: "Updated apartment",
+        owner: undefined,
+      },
+    });
+    const updated = result.units.storeys[0]?.units[0];
+    expect(updated?.displayName).toBe("Updated apartment");
+    expect(updated?.owner).toBeUndefined();
+    expect(updated?.layerId).toBe("layer-ifc-fragments");
+    expect(updated?.modelLocalIds).toEqual([114970]);
+    expect(updated?.globalIds).toEqual(["ifc-global-id"]);
+  });
+
   it("sets bimInspection to loading on BIM_ELEMENT_LOADING and ready on SELECT_BIM_ELEMENT", () => {
     const bimState = {
       ...initialState,
@@ -102,6 +162,7 @@ describe("application reducer", () => {
       type: "SELECT_BIM_ELEMENT",
       generation: 1,
       selection: {
+        layerId: "model-main",
         ref: {
           modelVersionId: "32222222-2222-4222-8222-222222222222" as never,
           modelLocalId: 1042,
@@ -113,6 +174,49 @@ describe("application reducer", () => {
     });
     expect(readyState.bimInspection.status).toBe("ready");
     expect(readyState.bimSelection?.title).toBe("Wall 1042");
+  });
+
+  it("tracks BIM catalog progress and ignores stale catalog completions", () => {
+    const loading = reduceAppState(
+      { ...initialState, generation: 3 },
+      { type: "BIM_CATALOG_LOADING", generation: 3 },
+    );
+    const progress = reduceAppState(loading, {
+      type: "BIM_CATALOG_PROGRESS",
+      generation: 3,
+      processed: 100,
+      total: 250,
+    });
+    expect(progress.bimCatalog).toMatchObject({
+      status: "loading",
+      processed: 100,
+      total: 250,
+    });
+
+    const stale = reduceAppState(progress, {
+      type: "BIM_CATALOG_READY",
+      generation: 2,
+      items: [],
+    });
+    expect(stale).toBe(progress);
+
+    const ready = reduceAppState(progress, {
+      type: "BIM_CATALOG_READY",
+      generation: 3,
+      items: [
+        {
+          layerId: "model-main",
+          ref: {
+            modelVersionId: "32222222-2222-4222-8222-222222222222" as never,
+            modelLocalId: 42,
+          },
+          title: "Wall",
+          category: "IfcWall",
+        },
+      ],
+    });
+    expect(ready.bimCatalog.status).toBe("ready");
+    expect(ready.bimCatalog.items[0]?.category).toBe("IfcWall");
   });
 
   it("sets environmentOpacity to 0.10 when entering BIM mode and allows updating opacity", () => {
@@ -133,5 +237,11 @@ describe("application reducer", () => {
       mode: "overview",
     });
     expect(overviewState.environmentOpacity).toBe(1.0);
+
+    const unitsState = reduceAppState(overviewState, {
+      type: "ENTER_MODE",
+      mode: "units",
+    });
+    expect(unitsState.environmentOpacity).toBe(0.25);
   });
 });

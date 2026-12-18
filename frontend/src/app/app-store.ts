@@ -2,12 +2,14 @@ import type {
   BuildingDetail,
   BuildingId,
   BuildingSummary,
+  HouseholdIndex,
   OccupancyView,
   SceneManifestV2,
   UnitId,
   UnitSummary,
 } from "@bim/shared";
 import type {
+  BimElementSummary,
   ViewerLayerState,
   ViewerPick,
 } from "../modules/viewer-runtime/index.js";
@@ -29,7 +31,16 @@ export type AppCommand =
       readonly generation: number;
       readonly detail: BuildingDetail;
       readonly manifest: SceneManifestV2;
-      readonly units: readonly UnitSummary[];
+      readonly householdIndex: HouseholdIndex;
+    }
+  | {
+      readonly type: "SELECT_STOREY";
+      readonly generation: number;
+      readonly storeyCode: string;
+    }
+  | {
+      readonly type: "SET_UNIT_CUT_RATIO";
+      readonly cutRatio: 0.2 | 0.5;
     }
   | {
       readonly type: "BUILDING_FAILED";
@@ -53,13 +64,20 @@ export type AppCommand =
       readonly unitId: UnitId;
     }
   | {
+      readonly type: "HOUSEHOLD_UNIT_UPDATED";
+      readonly generation: number;
+      readonly unit: UnitSummary;
+    }
+  | {
       readonly type: "OCCUPANCIES_READY";
       readonly generation: number;
+      readonly unitId: UnitId;
       readonly items: readonly OccupancyView[];
     }
   | {
       readonly type: "OCCUPANCIES_FAILED";
       readonly generation: number;
+      readonly unitId: UnitId;
       readonly message: string;
     }
   | {
@@ -87,6 +105,26 @@ export type AppCommand =
   | {
       readonly type: "BIM_ELEMENT_LOADING";
       readonly generation: number;
+    }
+  | {
+      readonly type: "BIM_CATALOG_LOADING";
+      readonly generation: number;
+    }
+  | {
+      readonly type: "BIM_CATALOG_PROGRESS";
+      readonly generation: number;
+      readonly processed: number;
+      readonly total: number;
+    }
+  | {
+      readonly type: "BIM_CATALOG_READY";
+      readonly generation: number;
+      readonly items: readonly BimElementSummary[];
+    }
+  | {
+      readonly type: "BIM_CATALOG_FAILED";
+      readonly generation: number;
+      readonly message: string;
     }
   | {
       readonly type: "SELECT_BIM_ELEMENT";
@@ -144,11 +182,22 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
           touchNavigation: "orbit",
         },
         bimSelection: undefined,
+        bimCatalog: {
+          status: "idle",
+          items: [],
+          processed: 0,
+          total: 0,
+          error: undefined,
+        },
         bimInspection: { status: "idle" },
         units: {
           query: "",
           status: "loading",
           items: [],
+          storeys: [],
+          selectedStoreyCode: undefined,
+          clipRatio: 0.5,
+          bindingCoverage: 0,
           selectedId: undefined,
         },
         occupancies: { status: "idle", items: [] },
@@ -174,7 +223,13 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
         units: {
           query: "",
           status: "ready",
-          items: command.units,
+          items: command.householdIndex.storeys.flatMap(
+            (storey) => storey.units,
+          ),
+          storeys: command.householdIndex.storeys,
+          selectedStoreyCode: undefined,
+          clipRatio: 0.5,
+          bindingCoverage: command.householdIndex.coverage,
           selectedId: undefined,
         },
       };
@@ -203,6 +258,24 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
         ...state,
         units: { ...state.units, status: "ready", items: command.units },
       };
+    case "SELECT_STOREY":
+      if (!isCurrent(state, command.generation) || state.mode !== "units") {
+        return state;
+      }
+      return {
+        ...state,
+        units: {
+          ...state.units,
+          selectedStoreyCode: command.storeyCode,
+          selectedId: undefined,
+        },
+        occupancies: { status: "idle", items: [] },
+      };
+    case "SET_UNIT_CUT_RATIO":
+      return {
+        ...state,
+        units: { ...state.units, clipRatio: command.cutRatio },
+      };
     case "SELECT_UNIT":
       if (!isCurrent(state, command.generation) || state.mode !== "units")
         return state;
@@ -212,14 +285,44 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
         occupancies: { status: "loading", items: [] },
         error: undefined,
       };
+    case "HOUSEHOLD_UNIT_UPDATED":
+      if (
+        !isCurrent(state, command.generation) ||
+        command.unit.buildingId !== state.building.selectedId
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        units: {
+          ...state.units,
+          items: state.units.items.map((unit) =>
+            unit.id === command.unit.id ? { ...unit, ...command.unit } : unit,
+          ),
+          storeys: state.units.storeys.map((storey) => ({
+            ...storey,
+            units: storey.units.map((unit) =>
+              unit.id === command.unit.id ? { ...unit, ...command.unit } : unit,
+            ),
+          })),
+        },
+      };
     case "OCCUPANCIES_READY":
-      if (!isCurrent(state, command.generation)) return state;
+      if (
+        !isCurrent(state, command.generation) ||
+        state.units.selectedId !== command.unitId
+      )
+        return state;
       return {
         ...state,
         occupancies: { status: "ready", items: command.items },
       };
     case "OCCUPANCIES_FAILED":
-      if (!isCurrent(state, command.generation)) return state;
+      if (
+        !isCurrent(state, command.generation) ||
+        state.units.selectedId !== command.unitId
+      )
+        return state;
       return {
         ...state,
         occupancies: { status: "error", items: [] },
@@ -270,6 +373,51 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
       if (!isCurrent(state, command.generation) || state.mode !== "bim")
         return state;
       return { ...state, bimInspection: { status: "loading" } };
+    case "BIM_CATALOG_LOADING":
+      if (!isCurrent(state, command.generation)) return state;
+      return {
+        ...state,
+        bimCatalog: {
+          ...state.bimCatalog,
+          status: "loading",
+          processed: 0,
+          total: 0,
+          error: undefined,
+        },
+      };
+    case "BIM_CATALOG_PROGRESS":
+      if (!isCurrent(state, command.generation)) return state;
+      return {
+        ...state,
+        bimCatalog: {
+          ...state.bimCatalog,
+          status: "loading",
+          processed: command.processed,
+          total: command.total,
+        },
+      };
+    case "BIM_CATALOG_READY":
+      if (!isCurrent(state, command.generation)) return state;
+      return {
+        ...state,
+        bimCatalog: {
+          status: "ready",
+          items: command.items,
+          processed: command.items.length,
+          total: command.items.length,
+          error: undefined,
+        },
+      };
+    case "BIM_CATALOG_FAILED":
+      if (!isCurrent(state, command.generation)) return state;
+      return {
+        ...state,
+        bimCatalog: {
+          ...state.bimCatalog,
+          status: "error",
+          error: command.message,
+        },
+      };
     case "SELECT_BIM_ELEMENT":
       if (!isCurrent(state, command.generation) || state.mode !== "bim")
         return state;
@@ -310,14 +458,19 @@ export function reduceAppState(state: AppState, command: AppCommand): AppState {
       return {
         ...state,
         mode: command.mode,
-        environmentOpacity: command.mode === "bim" ? 0.10 : 1.0,
+        environmentOpacity:
+          command.mode === "bim" ? 0.1 : command.mode === "units" ? 0.25 : 1.0,
         bimSelection: command.mode === "bim" ? state.bimSelection : undefined,
         bimInspection:
           command.mode === "bim" ? state.bimInspection : { status: "idle" },
         units:
           command.mode === "units"
             ? state.units
-            : { ...state.units, selectedId: undefined },
+            : {
+                ...state.units,
+                selectedStoreyCode: undefined,
+                selectedId: undefined,
+              },
         occupancies:
           command.mode === "units"
             ? state.occupancies

@@ -2,12 +2,14 @@ import type {
   BuildingDetail,
   BuildingId,
   BuildingSummary,
+  HouseholdStorey,
   OccupancyView,
   SceneManifestV2,
   UnitId,
   UnitSummary,
 } from "@bim/shared";
 import type {
+  BimElementSummary,
   ViewerLayerState,
   ViewerPick,
 } from "../modules/viewer-runtime/index.js";
@@ -37,6 +39,13 @@ export interface AppState {
     readonly touchNavigation: "orbit" | "vertical";
   };
   readonly bimSelection: ViewerPick | undefined;
+  readonly bimCatalog: {
+    readonly status: LoadStatus;
+    readonly items: readonly BimElementSummary[];
+    readonly processed: number;
+    readonly total: number;
+    readonly error?: string | undefined;
+  };
   readonly bimInspection: {
     readonly status: LoadStatus;
   };
@@ -44,6 +53,10 @@ export interface AppState {
     readonly query: string;
     readonly status: LoadStatus;
     readonly items: readonly UnitSummary[];
+    readonly storeys: readonly HouseholdStorey[];
+    readonly selectedStoreyCode: string | undefined;
+    readonly clipRatio: 0.2 | 0.5;
+    readonly bindingCoverage: number;
     readonly selectedId: UnitId | undefined;
   };
   readonly occupancies: {
@@ -68,8 +81,24 @@ export const initialState: AppState = {
     touchNavigation: "orbit",
   },
   bimSelection: undefined,
+  bimCatalog: {
+    status: "idle",
+    items: [],
+    processed: 0,
+    total: 0,
+    error: undefined,
+  },
   bimInspection: { status: "idle" },
-  units: { query: "", status: "idle", items: [], selectedId: undefined },
+  units: {
+    query: "",
+    status: "idle",
+    items: [],
+    storeys: [],
+    selectedStoreyCode: undefined,
+    clipRatio: 0.5,
+    bindingCoverage: 0,
+    selectedId: undefined,
+  },
   occupancies: { status: "idle", items: [] },
   environmentOpacity: 1.0,
   mode: "overview",

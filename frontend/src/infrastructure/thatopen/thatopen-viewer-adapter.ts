@@ -2,16 +2,19 @@ import * as OBC from "@thatopen/components";
 import * as FRAGS from "@thatopen/fragments";
 import type {
   CameraPose,
+  HouseholdStorey,
   PropertyEntry,
   PropertyGroup,
   SceneLayerManifest,
   SceneManifestV2,
+  UnitId,
 } from "@bim/shared";
 import CameraControls from "camera-controls";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import type {
   ApartmentSeedsGrouped,
+  BimElementSummary,
   ExtractedApartmentData,
   OperatorViewerPort,
   ViewerLayerState,
@@ -32,6 +35,26 @@ const hoverMaterial: FRAGS.MaterialDefinition = {
   transparent: true,
   renderedFaces: FRAGS.RenderedFaces.TWO,
   preserveOriginalMaterial: false,
+};
+
+const unitFloorMaterial: FRAGS.MaterialDefinition = {
+  color: new THREE.Color("#f45b69"),
+  opacity: 0.32,
+  transparent: true,
+  renderedFaces: FRAGS.RenderedFaces.TWO,
+  preserveOriginalMaterial: false,
+  depthWrite: false,
+  customId: "household-floor",
+};
+
+const unitSelectedMaterial: FRAGS.MaterialDefinition = {
+  color: new THREE.Color("#18a0d8"),
+  opacity: 0.7,
+  transparent: true,
+  renderedFaces: FRAGS.RenderedFaces.TWO,
+  preserveOriginalMaterial: false,
+  depthWrite: false,
+  customId: "household-selected",
 };
 
 const viewUpdateIntervalMs = 32;
@@ -57,7 +80,9 @@ function propertyValue(
   return undefined;
 }
 
-function cleanCategoryName(rawCategory: string | undefined): string | undefined {
+function cleanCategoryName(
+  rawCategory: string | undefined,
+): string | undefined {
   if (rawCategory === undefined || rawCategory.length === 0) return undefined;
   const trimmed = rawCategory.trim();
   if (trimmed.toUpperCase().startsWith("IFC")) {
@@ -73,6 +98,27 @@ interface ExtractedProperties {
   readonly category?: string | undefined;
 }
 
+interface PreparedStoreyView {
+  readonly storey: HouseholdStorey;
+  readonly items: Record<string, Set<number>>;
+  readonly unitByElement: ReadonlyMap<string, UnitId>;
+  readonly unitElements: ReadonlyMap<
+    UnitId,
+    { readonly layerId: string; readonly localIds: readonly number[] }
+  >;
+  readonly box?: THREE.Box3 | undefined;
+  readonly floorTop?: number | undefined;
+  readonly floorHeight?: number | undefined;
+}
+
+interface UnitOverlayBundle {
+  readonly storeyCode: string;
+  readonly group: THREE.Group;
+  readonly geometries: ReadonlySet<THREE.BufferGeometry>;
+  readonly materials: ReadonlyMap<UnitId, THREE.MeshBasicMaterial[]>;
+  readonly unitBoxes: ReadonlyMap<UnitId, THREE.Box3>;
+}
+
 function extractAllPropertiesAndGroups(
   item: Record<string, unknown> | undefined,
 ): ExtractedProperties {
@@ -81,7 +127,10 @@ function extractAllPropertiesAndGroups(
   }
 
   const allFlatProps: PropertyEntry[] = [];
-  const groupsMap = new Map<string, { label: string; entries: PropertyEntry[] }>();
+  const groupsMap = new Map<
+    string,
+    { label: string; entries: PropertyEntry[] }
+  >();
 
   function getOrCreateGroup(key: string, label: string) {
     let group = groupsMap.get(key);
@@ -180,7 +229,12 @@ function extractAllPropertiesAndGroups(
       }
     } else {
       for (const [k, v] of Object.entries(psetObj)) {
-        if (Array.isArray(v) || k.startsWith("_") || k === "Name" || k === "name") {
+        if (
+          Array.isArray(v) ||
+          k.startsWith("_") ||
+          k === "Name" ||
+          k === "name"
+        ) {
           continue;
         }
         const scalarVal = propertyValue(v);
@@ -250,7 +304,10 @@ function extractAllPropertiesAndGroups(
         allFlatProps.push({ key: `${label} Name`, value: name });
       }
       if (longName !== undefined) {
-        spatialGroup.entries.push({ key: `${label} Long Name`, value: longName });
+        spatialGroup.entries.push({
+          key: `${label} Long Name`,
+          value: longName,
+        });
         allFlatProps.push({ key: `${label} Long Name`, value: longName });
       }
       if (elevation !== undefined) {
@@ -388,7 +445,38 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
   private readonly fragmentLayerIds = new Set<string>();
   private hovered: { modelId: string; localId: number } | undefined;
   private selected: { modelId: string; localId: number } | undefined;
+  private activeStoreyItems: Record<string, Set<number>> = {};
+  private readonly activeUnitByElement = new Map<string, UnitId>();
+  private readonly activeUnitElements = new Map<
+    UnitId,
+    { readonly layerId: string; readonly localIds: readonly number[] }
+  >();
+  private readonly activeUnitBoxes = new Map<UnitId, THREE.Box3>();
+  private readonly unitOverlayIds = new WeakMap<THREE.Object3D, UnitId>();
+  private readonly storeyBounds = new Map<
+    string,
+    Promise<THREE.Box3 | undefined>
+  >();
+  private readonly unitOverlayCache = new Map<string, UnitOverlayBundle>();
+  private readonly unitOverlayBuilds = new Map<
+    string,
+    Promise<UnitOverlayBundle>
+  >();
+  private activeUnitOverlay: UnitOverlayBundle | undefined;
+  private activeStoreyCode: string | undefined;
+  private activeFloorTop: number | undefined;
+  private activeFloorHeight: number | undefined;
+  private selectedUnitId: UnitId | undefined;
+  private readonly unitClippingPlane = new THREE.Plane(
+    new THREE.Vector3(0, -1, 0),
+    0,
+  );
+  private unitClippingPlanes: THREE.Plane[] = [];
+  private unitCutRatio: 0.2 | 0.5 = 0.5;
+  private storeyTransitionToken = 0;
+  private storeyCommitQueue: Promise<void> = Promise.resolve();
   private hoverToken = 0;
+  private selectionToken = 0;
 
   public async initialize(
     container: HTMLElement,
@@ -396,14 +484,8 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
   ): Promise<void> {
     this.manifest = manifest;
     this.defaultCamera = manifest.settings.defaultCamera;
-    await verifyRuntimeAsset(
-      manifest.runtimeCompatibility.workerUrl,
-      "worker",
-    );
-    await verifyRuntimeAsset(
-      manifest.runtimeCompatibility.wasmUrl,
-      "wasm",
-    );
+    await verifyRuntimeAsset(manifest.runtimeCompatibility.workerUrl, "worker");
+    await verifyRuntimeAsset(manifest.runtimeCompatibility.wasmUrl, "wasm");
 
     const components = new OBC.Components();
     const world = components
@@ -430,6 +512,7 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
       powerPreference: "high-performance",
     });
     world.renderer.three.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    world.renderer.three.localClippingEnabled = true;
     world.camera = new OBC.SimpleCamera(components);
     components.init();
     components.get(OBC.Grids).create(world);
@@ -502,6 +585,7 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
             model.object.matrix.fromArray(layer.transform);
             model.object.matrixAutoUpdate = false;
             model.object.updateMatrixWorld(true);
+            model.getClippingPlanesEvent = () => this.unitClippingPlanes;
             await model.setVisible(undefined, layer.defaultVisible);
             this.fragmentLayerIds.add(layer.id);
           } else {
@@ -559,26 +643,103 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
       dom: renderer.three.domElement,
     });
     if (result === undefined) return undefined;
+    return this.inspectBimElement(
+      result.fragments.modelId,
+      result.localId,
+      result.point,
+      false,
+    );
+  }
+
+  public async selectBimElement(
+    element: BimElementSummary,
+    rawData?: Readonly<Record<string, unknown>>,
+  ): Promise<ViewerPick | undefined> {
+    const localId = element.ref.modelLocalId;
+    if (localId === undefined) return undefined;
+    return this.inspectBimElement(
+      element.layerId,
+      localId,
+      undefined,
+      true,
+      rawData,
+      element.box,
+    );
+  }
+
+  private async inspectBimElement(
+    modelId: string,
+    localId: number,
+    pickedPoint: THREE.Vector3 | undefined,
+    focusCamera: boolean,
+    rawData?: Readonly<Record<string, unknown>>,
+    precomputedBox?: {
+      readonly min: readonly [number, number, number];
+      readonly max: readonly [number, number, number];
+    },
+  ): Promise<ViewerPick | undefined> {
+    const token = ++this.selectionToken;
+    const fragments = this.requireFragments();
+    const model = fragments.list.get(modelId);
+    if (model === undefined) return undefined;
+    const data =
+      rawData ??
+      (
+        await model.getItemsData([localId], {
+          attributesDefault: true,
+          relations: {
+            IsDefinedBy: { attributes: true, relations: true },
+            IsTypedBy: { attributes: true, relations: true },
+            HasAssociations: { attributes: true, relations: true },
+            ContainedInStructure: { attributes: true, relations: true },
+            HasAssignments: { attributes: true, relations: true },
+            DefinesType: { attributes: true, relations: true },
+          },
+        })
+      )[0];
+    let box: THREE.Box3 | undefined;
+    if (focusCamera) {
+      if (precomputedBox !== undefined) {
+        box = new THREE.Box3(
+          new THREE.Vector3(...precomputedBox.min),
+          new THREE.Vector3(...precomputedBox.max),
+        );
+      } else {
+        try {
+          const candidate = await model.getMergedBox([localId]);
+          if (!candidate.isEmpty()) box = candidate;
+        } catch {
+          box = undefined;
+        }
+      }
+    }
+    if (token !== this.selectionToken) return undefined;
+
     this.hoverToken++;
     await this.clearHover();
-    await this.clearSelection();
-    const modelId = result.fragments.modelId;
+    await this.resetSelectionHighlight();
+    if (token !== this.selectionToken) return undefined;
     await fragments.highlight(selectionMaterial, {
-      [modelId]: new Set([result.localId]),
+      [modelId]: new Set([localId]),
     });
     await fragments.core.update();
-    this.selected = { modelId, localId: result.localId };
-    const [data] = await result.fragments.getItemsData([result.localId], {
-      attributesDefault: true,
-      relations: {
-        IsDefinedBy: { attributes: true, relations: true },
-        IsTypedBy: { attributes: true, relations: true },
-        HasAssociations: { attributes: true, relations: true },
-        ContainedInStructure: { attributes: true, relations: true },
-        HasAssignments: { attributes: true, relations: true },
-        DefinesType: { attributes: true, relations: true },
-      },
-    });
+    this.selected = { modelId, localId };
+
+    if (focusCamera && box !== undefined) {
+      const size = box.getSize(new THREE.Vector3());
+      const padding = Math.max(size.x, size.y, size.z, 0.25) * 0.35;
+      const animate =
+        typeof window === "undefined" ||
+        typeof window.matchMedia !== "function" ||
+        !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      await this.requireWorld().camera.controls.fitToBox(box, animate, {
+        paddingTop: padding,
+        paddingRight: padding,
+        paddingBottom: padding,
+        paddingLeft: padding,
+      });
+    }
+
     const extracted = extractAllPropertiesAndGroups(
       data as Record<string, unknown> | undefined,
     );
@@ -587,25 +748,35 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
     );
     const versionId = manifestLayer?.bim?.modelVersionId;
     if (versionId === undefined) return undefined;
+    const center =
+      pickedPoint ??
+      box?.getCenter(new THREE.Vector3()) ??
+      this.requireWorld().camera.controls.getTarget(new THREE.Vector3());
     return {
+      layerId: modelId,
       ref: {
         modelVersionId: versionId,
-        modelLocalId: result.localId,
+        modelLocalId: localId,
         globalId: propertyNamed(extracted.properties, "GlobalId"),
       },
       title:
         propertyNamed(extracted.properties, "Name", "LongName", "ObjectType") ??
         (extracted.category !== undefined
-          ? `${extracted.category} (${String(result.localId)})`
-          : `Element ${String(result.localId)}`),
+          ? `${extracted.category} (${String(localId)})`
+          : `Element ${String(localId)}`),
       category: extracted.category,
-      worldPosition: [result.point.x, result.point.y, result.point.z],
+      worldPosition: [center.x, center.y, center.z],
       properties: extracted.properties,
       groups: extracted.groups,
     };
   }
 
   public async clearSelection(): Promise<void> {
+    this.selectionToken++;
+    await this.resetSelectionHighlight();
+  }
+
+  private async resetSelectionHighlight(): Promise<void> {
     if (this.selected === undefined || this.fragments === undefined) return;
     const { modelId, localId } = this.selected;
     this.selected = undefined;
@@ -661,6 +832,7 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
   }
 
   public async clearHover(): Promise<void> {
+    this.setCanvasCursor("default");
     if (this.hovered === undefined || this.fragments === undefined) return;
     const { modelId, localId } = this.hovered;
     this.hovered = undefined;
@@ -677,6 +849,163 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
     await this.fragments.core.update();
   }
 
+  public async showStorey(
+    storey: HouseholdStorey,
+    cutRatio: 0.2 | 0.5 = 0.5,
+    adjacentStorey?: HouseholdStorey,
+  ): Promise<void> {
+    const fragments = this.requireFragments();
+    this.unitCutRatio = cutRatio;
+    const transitionToken = ++this.storeyTransitionToken;
+    const prepared = await this.prepareStoreyView(storey, adjacentStorey);
+    if (transitionToken !== this.storeyTransitionToken) return;
+
+    const committed = await this.enqueueStoreyCommit(async () => {
+      if (transitionToken !== this.storeyTransitionToken) return false;
+      if (Object.keys(this.activeStoreyItems).length > 0) {
+        await fragments.resetHighlight(this.activeStoreyItems);
+      }
+      if (transitionToken !== this.storeyTransitionToken) return false;
+
+      this.detachActiveUnitOverlay();
+      this.activeStoreyItems = prepared.items;
+      this.activeUnitByElement.clear();
+      this.activeUnitElements.clear();
+      this.activeUnitBoxes.clear();
+      for (const [key, unitId] of prepared.unitByElement) {
+        this.activeUnitByElement.set(key, unitId);
+      }
+      for (const [unitId, elements] of prepared.unitElements) {
+        this.activeUnitElements.set(unitId, elements);
+      }
+      this.activeStoreyCode = prepared.storey.code;
+      this.activeFloorTop = prepared.floorTop;
+      this.activeFloorHeight = prepared.floorHeight;
+      this.selectedUnitId = undefined;
+
+      if (
+        prepared.floorTop !== undefined &&
+        prepared.floorHeight !== undefined
+      ) {
+        this.activateStoreyClipping(
+          prepared.floorTop + prepared.floorHeight * this.unitCutRatio,
+        );
+      } else {
+        this.deactivateStoreyClipping();
+      }
+
+      const cachedOverlay = this.unitOverlayCache.get(prepared.storey.code);
+      if (cachedOverlay !== undefined) this.attachUnitOverlay(cachedOverlay);
+      if (Object.keys(prepared.items).length > 0) {
+        await fragments.highlight(unitFloorMaterial, prepared.items);
+      }
+      await fragments.core.update(true);
+      return transitionToken === this.storeyTransitionToken;
+    });
+    if (!committed) return;
+
+    const overlayTask = this.installUnitOverlay(
+      prepared.storey,
+      transitionToken,
+    );
+    const cameraTask =
+      prepared.box === undefined
+        ? Promise.resolve()
+        : this.frameBox(prepared.box, transitionToken);
+    await Promise.all([overlayTask, cameraTask]);
+  }
+
+  public async setStoreyCutRatio(
+    storeyCode: string,
+    cutRatio: 0.2 | 0.5,
+  ): Promise<void> {
+    this.unitCutRatio = cutRatio;
+    await this.enqueueStoreyCommit(async () => {
+      if (
+        this.activeStoreyCode !== storeyCode ||
+        this.activeFloorTop === undefined ||
+        this.activeFloorHeight === undefined
+      ) {
+        return;
+      }
+      this.activateStoreyClipping(
+        this.activeFloorTop + this.activeFloorHeight * cutRatio,
+      );
+      await this.fragments?.core.update(true);
+    });
+  }
+
+  public async clearStoreyView(): Promise<void> {
+    const transitionToken = ++this.storeyTransitionToken;
+    this.hoverToken++;
+    this.setCanvasCursor("default");
+    await this.enqueueStoreyCommit(async () => {
+      if (transitionToken !== this.storeyTransitionToken) return;
+      const fragments = this.fragments;
+      if (
+        fragments !== undefined &&
+        Object.keys(this.activeStoreyItems).length > 0
+      ) {
+        await fragments.resetHighlight(this.activeStoreyItems);
+      }
+      if (transitionToken !== this.storeyTransitionToken) return;
+      this.activeStoreyItems = {};
+      this.activeUnitByElement.clear();
+      this.activeUnitElements.clear();
+      this.activeUnitBoxes.clear();
+      this.detachActiveUnitOverlay();
+      this.activeStoreyCode = undefined;
+      this.activeFloorTop = undefined;
+      this.activeFloorHeight = undefined;
+      this.selectedUnitId = undefined;
+      this.deactivateStoreyClipping();
+      await fragments?.core.update(true);
+    });
+  }
+
+  public async hoverUnit(clientX: number, clientY: number): Promise<void> {
+    const token = ++this.hoverToken;
+    const unitId = await this.unitAtScreenPoint(clientX, clientY);
+    if (token !== this.hoverToken) return;
+    this.setCanvasCursor(unitId === undefined ? "default" : "pointer");
+  }
+
+  public async pickUnit(
+    clientX: number,
+    clientY: number,
+  ): Promise<UnitId | undefined> {
+    const unitId = await this.unitAtScreenPoint(clientX, clientY);
+    if (unitId === undefined) return undefined;
+    await this.selectUnitVisual(unitId);
+    return unitId;
+  }
+
+  public async selectUnitVisual(unitId: UnitId): Promise<void> {
+    const fragments = this.fragments;
+    const target = this.activeUnitElements.get(unitId);
+    if (fragments === undefined || target === undefined) return;
+    if (this.selectedUnitId === unitId) return;
+
+    if (Object.keys(this.activeStoreyItems).length > 0) {
+      await fragments.resetHighlight(this.activeStoreyItems);
+      await fragments.highlight(unitFloorMaterial, this.activeStoreyItems);
+    }
+    await fragments.highlight(unitSelectedMaterial, {
+      [target.layerId]: new Set(target.localIds),
+    });
+    for (const [candidateId, materials] of this.activeUnitOverlay?.materials ??
+      []) {
+      const selected = candidateId === unitId;
+      for (const material of materials) {
+        material.color.set(selected ? "#18a0d8" : "#f45b69");
+        material.opacity = selected ? 0.72 : 0.4;
+        material.needsUpdate = true;
+      }
+    }
+    this.selectedUnitId = unitId;
+    await fragments.core.update();
+  }
+
   public setEnvironmentOpacity(opacity: number): void {
     const clamped = Math.max(0, Math.min(1, opacity));
     for (const scene of this.contextLayers.values()) {
@@ -690,12 +1019,19 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
               if (mat.userData["originalTransparent"] === undefined) {
                 mat.userData["originalTransparent"] = mat.transparent;
                 mat.userData["originalOpacity"] = mat.opacity;
+                mat.userData["originalDepthWrite"] = mat.depthWrite;
               }
               mat.transparent =
                 clamped < 1 || Boolean(mat.userData["originalTransparent"]);
               const origOpacity =
                 (mat.userData["originalOpacity"] as number | undefined) ?? 1;
               mat.opacity = clamped * origOpacity;
+              mat.depthWrite =
+                clamped < 1
+                  ? false
+                  : ((mat.userData["originalDepthWrite"] as
+                      | boolean
+                      | undefined) ?? true);
               mat.needsUpdate = true;
             }
           }
@@ -739,6 +1075,23 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
       await this.setCamera(this.defaultCamera);
   }
 
+  public getCurrentCameraPose(): CameraPose {
+    const world = this.requireWorld();
+    const position = world.camera.controls.getPosition(new THREE.Vector3());
+    const target = world.camera.controls.getTarget(new THREE.Vector3());
+    const camera = world.camera.three;
+    const pose: CameraPose = {
+      position: [position.x, position.y, position.z],
+      target: [target.x, target.y, target.z],
+      ...(camera instanceof THREE.PerspectiveCamera ? { fov: camera.fov } : {}),
+    };
+    return pose;
+  }
+
+  public setDefaultCamera(pose: CameraPose): void {
+    this.defaultCamera = pose;
+  }
+
   public setTouchNavigation(mode: "orbit" | "vertical"): void {
     if (this.world === undefined) return;
     this.world.camera.controls.touches.one =
@@ -756,6 +1109,10 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
   public async dispose(): Promise<void> {
     await this.clearHover();
     await this.clearSelection();
+    await this.clearStoreyView();
+    await Promise.allSettled([...this.unitOverlayBuilds.values()]);
+    this.disposeUnitOverlayCache();
+    this.storeyBounds.clear();
     for (const object of this.contextLayers.values()) {
       object.removeFromParent();
       object.traverse((child) => {
@@ -771,6 +1128,7 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
     }
     this.contextLayers.clear();
     this.fragmentLayerIds.clear();
+    this.selectionToken++;
     this.components?.dispose();
     this.components = undefined;
     this.world = undefined;
@@ -796,10 +1154,7 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
       const model = this.fragments.list.get(layerId);
       if (!model) continue;
       try {
-        const rawIds = await model.getLocalIds();
-        const ids: number[] = Array.isArray(rawIds)
-          ? (rawIds as number[])
-          : Array.from((rawIds as Iterable<number> | undefined) ?? []);
+        const ids = await model.getLocalIds();
         if (ids.length > 0) {
           modelTasks.push({ model, localIds: ids });
           totalElements += ids.length;
@@ -830,7 +1185,6 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
           });
 
           for (const item of itemsData) {
-            if (!item || typeof item !== "object") continue;
             const extracted = extractAllPropertiesAndGroups(
               item as Record<string, unknown>,
             );
@@ -854,12 +1208,10 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
                 k === "unit_no" ||
                 k === "unit_name"
               ) {
-                if (prop.value !== null && prop.value !== undefined) {
-                  const s = String(prop.value).trim();
-                  if (s.length > 0) {
-                    apartmentVal = s;
-                    break;
-                  }
+                const s = String(prop.value).trim();
+                if (s.length > 0) {
+                  apartmentVal = s;
+                  break;
                 }
               }
             }
@@ -929,12 +1281,10 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
                 k === "tang" ||
                 k === "tang_so"
               ) {
-                if (prop.value !== null && prop.value !== undefined) {
-                  const s = String(prop.value).trim();
-                  if (s.length > 0) {
-                    livingFloorVal = s;
-                    break;
-                  }
+                const s = String(prop.value).trim();
+                if (s.length > 0) {
+                  livingFloorVal = s;
+                  break;
                 }
               }
             }
@@ -947,19 +1297,19 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
                   k.includes("spatial container name") ||
                   k.includes("building storey")
                 ) {
-                  if (prop.value !== null && prop.value !== undefined) {
-                    const s = String(prop.value).trim();
-                    if (s.length > 0) {
-                      livingFloorVal = s;
-                      break;
-                    }
+                  const s = String(prop.value).trim();
+                  if (s.length > 0) {
+                    livingFloorVal = s;
+                    break;
                   }
                 }
               }
             }
 
             if (!livingFloorVal) {
-              const match = /(?:[A-Za-z_-]*)(\d{1,2})(\d{2})$/.exec(apartmentVal);
+              const match = /(?:[A-Za-z_-]*)(\d{1,2})(\d{2})$/.exec(
+                apartmentVal,
+              );
               if (match?.[1]) {
                 livingFloorVal = String(parseInt(match[1], 10));
               } else {
@@ -976,9 +1326,8 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
             }
 
             let floorKey = livingFloorVal ?? "Unknown";
-            const floorDigits = /(?:Floor|Level|Tầng|Storey|L)?\s*0*(\d+)/i.exec(
-              floorKey,
-            );
+            const floorDigits =
+              /(?:Floor|Level|Tầng|Storey|L)?\s*0*(\d+)/i.exec(floorKey);
             if (floorDigits?.[1]) {
               floorKey = floorDigits[1];
             }
@@ -1052,7 +1401,6 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
     return sortedGrouped;
   }
 
-
   private requireWorld(): OBC.SimpleWorld<
     OBC.SimpleScene,
     OBC.SimpleCamera,
@@ -1067,5 +1415,426 @@ export class ThatOpenViewerAdapter implements OperatorViewerPort {
     if (this.fragments === undefined)
       throw new Error("Fragments manager is unavailable");
     return this.fragments;
+  }
+
+  private async unitAtScreenPoint(
+    clientX: number,
+    clientY: number,
+  ): Promise<UnitId | undefined> {
+    const world = this.world;
+    const fragments = this.fragments;
+    const renderer = world?.renderer;
+    if (world === undefined || fragments === undefined || renderer == null) {
+      return undefined;
+    }
+    const overlayUnitId = this.overlayUnitAtScreenPoint(
+      clientX,
+      clientY,
+      renderer.three.domElement,
+      world.camera.three,
+    );
+    if (overlayUnitId !== undefined) return overlayUnitId;
+    const result = await fragments.raycast({
+      camera: world.camera.three,
+      mouse: new THREE.Vector2(clientX, clientY),
+      dom: renderer.three.domElement,
+    });
+    if (result === undefined) return undefined;
+
+    const direct = this.activeUnitByElement.get(
+      `${result.fragments.modelId}:${String(result.localId)}`,
+    );
+    if (direct !== undefined) return direct;
+
+    let match:
+      | { readonly unitId: UnitId; readonly footprint: number }
+      | undefined;
+    for (const [unitId, box] of this.activeUnitBoxes) {
+      const tolerance = 0.08;
+      if (
+        result.point.x < box.min.x - tolerance ||
+        result.point.x > box.max.x + tolerance ||
+        result.point.z < box.min.z - tolerance ||
+        result.point.z > box.max.z + tolerance
+      ) {
+        continue;
+      }
+      const footprint = (box.max.x - box.min.x) * (box.max.z - box.min.z);
+      if (match === undefined || footprint < match.footprint) {
+        match = { unitId, footprint };
+      }
+    }
+    return match?.unitId;
+  }
+
+  private setCanvasCursor(cursor: "default" | "pointer"): void {
+    const canvas = this.world?.renderer?.three.domElement;
+    if (canvas !== undefined) canvas.style.cursor = cursor;
+  }
+
+  private activateStoreyClipping(clipY: number): void {
+    this.unitClippingPlane.constant = clipY;
+    const renderer = this.world?.renderer;
+    if (this.unitClippingPlanes.length === 0) {
+      this.unitClippingPlanes = [this.unitClippingPlane];
+      renderer?.setPlane(true, this.unitClippingPlane, false);
+    } else {
+      renderer?.updateClippingPlanes();
+    }
+  }
+
+  private deactivateStoreyClipping(): void {
+    if (this.unitClippingPlanes.length === 0) return;
+    this.world?.renderer?.setPlane(false, this.unitClippingPlane, false);
+    this.unitClippingPlanes = [];
+  }
+
+  private async frameBox(
+    box: THREE.Box3,
+    transitionToken: number,
+  ): Promise<void> {
+    if (transitionToken !== this.storeyTransitionToken) return;
+    const world = this.requireWorld();
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const radius = Math.max(size.x, size.z, 8) * 0.8;
+    await world.camera.controls.setLookAt(
+      center.x + radius,
+      center.y + Math.max(5, radius * 0.55),
+      center.z + radius,
+      center.x,
+      center.y,
+      center.z,
+      true,
+    );
+  }
+
+  private async prepareStoreyView(
+    storey: HouseholdStorey,
+    adjacentStorey?: HouseholdStorey,
+  ): Promise<PreparedStoreyView> {
+    const fragments = this.fragments;
+    const items: Record<string, Set<number>> = {};
+    const unitByElement = new Map<string, UnitId>();
+    const unitElements = new Map<
+      UnitId,
+      { readonly layerId: string; readonly localIds: readonly number[] }
+    >();
+
+    if (fragments !== undefined) {
+      for (const unit of storey.units) {
+        const layerId = unit.layerId;
+        if (
+          layerId === undefined ||
+          fragments.list.get(layerId) === undefined
+        ) {
+          continue;
+        }
+        const localIds = [
+          ...new Set(unit.modelLocalIds.filter(Number.isInteger)),
+        ];
+        if (localIds.length === 0) continue;
+        const layerItems = items[layerId] ?? new Set<number>();
+        items[layerId] = layerItems;
+        for (const localId of localIds) {
+          layerItems.add(localId);
+          unitByElement.set(`${layerId}:${String(localId)}`, unit.id);
+        }
+        unitElements.set(unit.id, { layerId, localIds });
+      }
+    }
+
+    if (Object.keys(items).length === 0) {
+      return { storey, items, unitByElement, unitElements };
+    }
+    const [box, adjacentBox] = await Promise.all([
+      this.getStoreyMergedBox(storey),
+      adjacentStorey === undefined
+        ? Promise.resolve(undefined)
+        : this.getStoreyMergedBox(adjacentStorey),
+    ]);
+    if (box === undefined) {
+      return { storey, items, unitByElement, unitElements };
+    }
+    const floorTop = box.max.y;
+    const measuredHeight =
+      adjacentBox === undefined
+        ? undefined
+        : Math.abs(adjacentBox.max.y - floorTop);
+    const floorHeight =
+      measuredHeight !== undefined &&
+      measuredHeight >= 2 &&
+      measuredHeight <= 10
+        ? measuredHeight
+        : 3.6;
+    return {
+      storey,
+      items,
+      unitByElement,
+      unitElements,
+      box,
+      floorTop,
+      floorHeight,
+    };
+  }
+
+  private async getStoreyMergedBox(
+    storey: HouseholdStorey,
+  ): Promise<THREE.Box3 | undefined> {
+    const cached = this.storeyBounds.get(storey.code);
+    if (cached !== undefined) return cached;
+    const pending = this.computeStoreyMergedBox(storey);
+    this.storeyBounds.set(storey.code, pending);
+    return pending;
+  }
+
+  private async computeStoreyMergedBox(
+    storey: HouseholdStorey,
+  ): Promise<THREE.Box3 | undefined> {
+    const fragments = this.fragments;
+    if (fragments === undefined) return undefined;
+    const idsByLayer = new Map<string, Set<number>>();
+    for (const unit of storey.units) {
+      if (unit.layerId === undefined || unit.modelLocalIds.length === 0)
+        continue;
+      const ids = idsByLayer.get(unit.layerId) ?? new Set<number>();
+      unit.modelLocalIds.filter(Number.isInteger).forEach((id) => ids.add(id));
+      idsByLayer.set(unit.layerId, ids);
+    }
+
+    const result = new THREE.Box3();
+    const boxes = await Promise.all(
+      [...idsByLayer].map(async ([layerId, ids]) => {
+        const model = fragments.list.get(layerId);
+        if (model === undefined || ids.size === 0) return undefined;
+        try {
+          const box = await model.getMergedBox([...ids]);
+          box.applyMatrix4(model.object.matrixWorld);
+          return box.isEmpty() ? undefined : box;
+        } catch {
+          // Ignore stale bindings in one layer and keep the valid layers.
+          return undefined;
+        }
+      }),
+    );
+    for (const box of boxes) {
+      if (box !== undefined) result.union(box);
+    }
+    return result.isEmpty() ? undefined : result;
+  }
+
+  private async installUnitOverlay(
+    storey: HouseholdStorey,
+    transitionToken: number,
+  ): Promise<void> {
+    const bundle = await this.getOrCreateUnitOverlay(storey);
+    if (transitionToken !== this.storeyTransitionToken) return;
+    await this.enqueueStoreyCommit(() => {
+      if (
+        transitionToken !== this.storeyTransitionToken ||
+        this.activeStoreyCode !== storey.code
+      ) {
+        return;
+      }
+      this.attachUnitOverlay(bundle);
+    });
+  }
+
+  private async getOrCreateUnitOverlay(
+    storey: HouseholdStorey,
+  ): Promise<UnitOverlayBundle> {
+    const cached = this.unitOverlayCache.get(storey.code);
+    if (cached !== undefined) {
+      this.unitOverlayCache.delete(storey.code);
+      this.unitOverlayCache.set(storey.code, cached);
+      return cached;
+    }
+    const activeBuild = this.unitOverlayBuilds.get(storey.code);
+    if (activeBuild !== undefined) return activeBuild;
+    const build = this.buildUnitOverlay(storey)
+      .then((bundle) => {
+        this.unitOverlayCache.set(storey.code, bundle);
+        this.evictUnitOverlayCache();
+        return bundle;
+      })
+      .finally(() => this.unitOverlayBuilds.delete(storey.code));
+    this.unitOverlayBuilds.set(storey.code, build);
+    return build;
+  }
+
+  private async buildUnitOverlay(
+    storey: HouseholdStorey,
+  ): Promise<UnitOverlayBundle> {
+    const world = this.world;
+    const fragments = this.fragments;
+    const group = new THREE.Group();
+    group.name = `household-overlays-${storey.code}`;
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Map<UnitId, THREE.MeshBasicMaterial[]>();
+    const unitBoxes = new Map<UnitId, THREE.Box3>();
+    const bundle: UnitOverlayBundle = {
+      storeyCode: storey.code,
+      group,
+      geometries,
+      materials,
+      unitBoxes,
+    };
+    if (world === undefined || fragments === undefined) return bundle;
+
+    await Promise.all(
+      storey.units.map(async (unit) => {
+        if (unit.layerId === undefined || unit.modelLocalIds.length === 0)
+          return;
+        const model = fragments.list.get(unit.layerId);
+        if (model === undefined) return;
+        try {
+          const itemsGeometry = await model.getItemsGeometry([
+            ...unit.modelLocalIds,
+          ]);
+          const unitMaterials: THREE.MeshBasicMaterial[] = [];
+          const unitBox = new THREE.Box3();
+          for (const meshDataList of itemsGeometry) {
+            for (const meshData of meshDataList) {
+              if (
+                meshData.positions === undefined ||
+                meshData.indices === undefined
+              ) {
+                continue;
+              }
+              const geometry = new THREE.BufferGeometry();
+              geometry.setAttribute(
+                "position",
+                new THREE.Float32BufferAttribute(meshData.positions, 3),
+              );
+              geometry.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
+              geometry.computeBoundingBox();
+              const material = new THREE.MeshBasicMaterial({
+                color: "#f45b69",
+                opacity: 0.4,
+                transparent: true,
+                depthTest: true,
+                depthWrite: false,
+                side: THREE.DoubleSide,
+                polygonOffset: true,
+                polygonOffsetFactor: -2,
+                polygonOffsetUnits: -2,
+              });
+              const mesh = new THREE.Mesh(geometry, material);
+              const worldTransform = model.object.matrixWorld
+                .clone()
+                .multiply(meshData.transform);
+              mesh.name = `household-overlay-${unit.code}`;
+              this.unitOverlayIds.set(mesh, unit.id);
+              mesh.applyMatrix4(worldTransform);
+              mesh.position.y += 0.08;
+              mesh.renderOrder = 10;
+              group.add(mesh);
+              geometries.add(geometry);
+              unitMaterials.push(material);
+              if (geometry.boundingBox !== null) {
+                unitBox.union(
+                  geometry.boundingBox.clone().applyMatrix4(worldTransform),
+                );
+              }
+            }
+          }
+          if (unitMaterials.length > 0) materials.set(unit.id, unitMaterials);
+          if (!unitBox.isEmpty()) unitBoxes.set(unit.id, unitBox);
+        } catch (error: unknown) {
+          console.warn(`Could not create overlay for ${unit.code}`, error);
+          // Fragment highlighting remains as the low-cost fallback.
+        }
+      }),
+    );
+    return bundle;
+  }
+
+  private overlayUnitAtScreenPoint(
+    clientX: number,
+    clientY: number,
+    canvas: HTMLCanvasElement,
+    camera: THREE.Camera,
+  ): UnitId | undefined {
+    const group = this.activeUnitOverlay?.group;
+    if (group === undefined) return undefined;
+    const bounds = canvas.getBoundingClientRect();
+    if (bounds.width === 0 || bounds.height === 0) return undefined;
+    const pointer = new THREE.Vector2(
+      ((clientX - bounds.left) / bounds.width) * 2 - 1,
+      -((clientY - bounds.top) / bounds.height) * 2 + 1,
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(pointer, camera);
+    const hit = raycaster
+      .intersectObject(group, true)
+      .find(({ point }) =>
+        this.unitClippingPlanes.every(
+          (plane) => plane.distanceToPoint(point) >= 0,
+        ),
+      );
+    return hit === undefined ? undefined : this.unitOverlayIds.get(hit.object);
+  }
+
+  private attachUnitOverlay(bundle: UnitOverlayBundle): void {
+    if (this.activeUnitOverlay !== bundle) {
+      this.detachActiveUnitOverlay();
+      this.world?.scene.three.add(bundle.group);
+      this.activeUnitOverlay = bundle;
+    }
+    this.activeUnitBoxes.clear();
+    for (const [unitId, box] of bundle.unitBoxes) {
+      this.activeUnitBoxes.set(unitId, box);
+    }
+    for (const [unitId, materials] of bundle.materials) {
+      const selected = unitId === this.selectedUnitId;
+      for (const material of materials) {
+        material.color.set(selected ? "#18a0d8" : "#f45b69");
+        material.opacity = selected ? 0.72 : 0.4;
+      }
+    }
+  }
+
+  private detachActiveUnitOverlay(): void {
+    this.activeUnitOverlay?.group.removeFromParent();
+    this.activeUnitOverlay = undefined;
+    this.activeUnitBoxes.clear();
+  }
+
+  private evictUnitOverlayCache(): void {
+    const maximumCachedFloors = 3;
+    while (this.unitOverlayCache.size > maximumCachedFloors) {
+      const candidate = [...this.unitOverlayCache.entries()].find(
+        ([, bundle]) => bundle !== this.activeUnitOverlay,
+      );
+      if (candidate === undefined) return;
+      const [storeyCode, bundle] = candidate;
+      this.unitOverlayCache.delete(storeyCode);
+      this.disposeUnitOverlayBundle(bundle);
+    }
+  }
+
+  private disposeUnitOverlayBundle(bundle: UnitOverlayBundle): void {
+    bundle.group.removeFromParent();
+    for (const geometry of bundle.geometries) geometry.dispose();
+    for (const materials of bundle.materials.values()) {
+      materials.forEach((material) => material.dispose());
+    }
+  }
+
+  private disposeUnitOverlayCache(): void {
+    this.detachActiveUnitOverlay();
+    for (const bundle of this.unitOverlayCache.values()) {
+      this.disposeUnitOverlayBundle(bundle);
+    }
+    this.unitOverlayCache.clear();
+  }
+
+  private enqueueStoreyCommit<T>(operation: () => T | Promise<T>): Promise<T> {
+    const result = this.storeyCommitQueue.then(operation, operation);
+    this.storeyCommitQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 }

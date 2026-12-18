@@ -2,13 +2,14 @@ import type { AppCoordinator } from "../../app/app-coordinator.js";
 import type { AppState } from "../../app/app-state.js";
 import type { AppStore } from "../../app/app-store.js";
 import { renderBimPanel } from "../bim-inspection/render-bim-panel.js";
+import { createHouseholdEditor } from "../household-management/household-editor.js";
 import { renderHouseholdPanel } from "../units/render-household-panel.js";
 import { ViewerSessionController } from "../viewer-runtime/index.js";
 
 // ============================================================================
 // DEBUG TOOL: Set to false (or comment out) to easily disable debug tools
 // ============================================================================
-export const ENABLE_DEBUG_TOOLS = true;
+export const ENABLE_DEBUG_TOOLS: boolean = import.meta.env.DEV;
 
 const ICONS = {
   cube: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.12 6.4-8-4.5a2 2 0 0 0-2.24 0l-8 4.5A2 2 0 0 0 2 8.16v7.68a2 2 0 0 0 .88 1.76l8 4.5a2 2 0 0 0 2.24 0l8-4.5A2 2 0 0 0 22 15.84V8.16a2 2 0 0 0-.88-1.76Z"/><path d="m2.5 7.5 9.5 5.5 9.5-5.5"/><path d="M12 13v9"/></svg>`,
@@ -148,52 +149,68 @@ export function renderOperatorShell(
         ${
           ENABLE_DEBUG_TOOLS
             ? `
-        <button class="debug-seed-btn" type="button" title="Open seed debug tools" aria-label="Open seed debug tools" aria-controls="debug-seed-panel" aria-expanded="false">
+        <button class="debug-seed-btn" type="button" title="Open developer tools" aria-label="Open developer tools" aria-controls="debug-seed-panel" aria-expanded="false">
           <span class="action-icon" aria-hidden="true">${ICONS.terminal}</span>
         </button>
         <div id="debug-seed-panel" class="debug-seed-panel ui-surface" role="dialog" aria-labelledby="debug-seed-title" hidden>
           <div class="debug-seed-header">
             <div class="debug-seed-title-row">
               <span class="debug-seed-icon">${ICONS.terminal}</span>
-              <h3 id="debug-seed-title" class="debug-seed-title">IFC Apartment Seed Extractor</h3>
+              <h3 id="debug-seed-title" class="debug-seed-title">Developer Tools</h3>
               <span class="debug-badge">DEBUG</span>
             </div>
             <button class="debug-close-btn" type="button" aria-label="Close debug panel">&times;</button>
           </div>
           <div class="debug-seed-body">
-            <p class="debug-seed-desc">
-              Scans all IFC elements in current models containing <code>Apartment</code> metadata, extracts <code>Area</code> &amp; <code>LivingFloor</code>, groups by floor, and outputs downloadable JSON seeds.
-            </p>
-            <div class="debug-seed-actions">
-              <button class="admin-btn admin-btn-primary debug-run-btn" type="button">
-                <span>⚡ Scan &amp; Export Seeds (.json)</span>
+            <section class="debug-tool-section" aria-labelledby="debug-camera-title">
+              <h4 id="debug-camera-title" class="debug-tool-title">Default camera view</h4>
+              <p class="debug-seed-desc">
+                Save the current camera position, orbit target, and field of view as this scene's default. The saved view is restored after reloads.
+              </p>
+              <button class="admin-btn admin-btn-secondary debug-tool-action debug-camera-btn" type="button">
+                <span class="debug-action-icon" aria-hidden="true">${ICONS.camera}</span>
+                <span>Save current view as default</span>
               </button>
-            </div>
-            <div class="debug-status-row" hidden>
-              <div class="debug-spinner" hidden></div>
-              <span class="debug-status-text">Ready</span>
-            </div>
-            <div class="debug-result-container" hidden>
-              <div class="debug-result-header">
-                <span class="debug-result-count">0 items found</span>
-                <div class="debug-result-buttons">
-                  <button type="button" class="admin-btn admin-btn-secondary small debug-copy-btn">
-                    ${ICONS.copy}
-                    <span>Copy JSON</span>
-                  </button>
-                  <button type="button" class="admin-btn admin-btn-secondary small debug-save-btn">
-                    ${ICONS.download}
-                    <span>Save .json</span>
-                  </button>
-                </div>
+              <output class="debug-status-row debug-camera-status" aria-live="polite" hidden></output>
+            </section>
+            <section class="debug-tool-section" aria-labelledby="debug-seeds-title">
+              <h4 id="debug-seeds-title" class="debug-tool-title">IFC apartment seeds</h4>
+              <p class="debug-seed-desc">
+                Scans all IFC elements in current models containing <code>Apartment</code> metadata, extracts <code>Area</code> &amp; <code>LivingFloor</code>, groups by floor, and outputs downloadable JSON seeds.
+              </p>
+              <div class="debug-seed-actions">
+                <button class="admin-btn admin-btn-primary debug-tool-action debug-run-btn" type="button">
+                  <span class="debug-action-icon" aria-hidden="true">${ICONS.terminal}</span>
+                  <span>Scan &amp; Export Seeds (.json)</span>
+                </button>
               </div>
-              <pre class="debug-json-preview font-mono"></pre>
-            </div>
+              <div class="debug-status-row debug-seed-status" hidden>
+                <div class="debug-spinner" hidden></div>
+                <span class="debug-status-text">Ready</span>
+              </div>
+              <div class="debug-result-container" hidden>
+                <div class="debug-result-header">
+                  <span class="debug-result-count">0 items found</span>
+                  <div class="debug-result-buttons">
+                    <button type="button" class="admin-btn admin-btn-secondary small debug-copy-btn">
+                      ${ICONS.copy}
+                      <span>Copy JSON</span>
+                    </button>
+                    <button type="button" class="admin-btn admin-btn-secondary small debug-save-btn">
+                      ${ICONS.download}
+                      <span>Save .json</span>
+                    </button>
+                  </div>
+                </div>
+                <pre class="debug-json-preview font-mono"></pre>
+              </div>
+            </section>
           </div>
         </div>`
             : ""
         }
       </main>
+      <div class="household-editor-host"></div>
       <div class="error-toast" role="alert" hidden></div>
     </div>`;
 
@@ -231,6 +248,15 @@ export function renderOperatorShell(
     root,
     ".error-toast",
     HTMLElement,
+  );
+  const householdEditorHost = requiredElement<HTMLElement>(
+    root,
+    ".household-editor-host",
+    HTMLElement,
+  );
+  const householdEditor = createHouseholdEditor(
+    householdEditorHost,
+    coordinator,
   );
   const buildingSelect = requiredElement<HTMLSelectElement>(
     root,
@@ -282,7 +308,7 @@ export function renderOperatorShell(
     ".env-opacity-badge",
     HTMLElement,
   );
-  const viewer = new ViewerSessionController(store, canvasHost);
+  const viewer = new ViewerSessionController(store, canvasHost, coordinator);
   viewer.start();
   const touchCapable =
     navigator.maxTouchPoints > 0 ||
@@ -290,6 +316,7 @@ export function renderOperatorShell(
   let pointerStart: { readonly x: number; readonly y: number } | undefined;
   let hoverRaf: number | undefined;
   let lastHoverPos: { x: number; y: number } | undefined;
+  let lastViewerLayoutKey = "";
 
   for (const surface of root.querySelectorAll(".ui-surface")) {
     surface.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -301,7 +328,7 @@ export function renderOperatorShell(
   canvasHost.addEventListener("pointermove", (event) => {
     if (event.buttons !== 0 || pointerStart !== undefined) return;
     const state = store.getState();
-    if (state.mode !== "bim") return;
+    if (state.mode !== "bim" && state.mode !== "units") return;
     lastHoverPos = { x: event.clientX, y: event.clientY };
     if (hoverRaf === undefined) {
       hoverRaf = requestAnimationFrame(() => {
@@ -327,7 +354,11 @@ export function renderOperatorShell(
       event.clientY - pointerStart.y,
     );
     pointerStart = undefined;
-    if (distance <= 4) void viewer.selectAt(event.clientX, event.clientY);
+    if (distance <= 4) {
+      void viewer.selectAt(event.clientX, event.clientY).then((unitId) => {
+        if (unitId !== undefined) void coordinator.selectUnit(unitId);
+      });
+    }
   });
   envOpacitySlider.addEventListener("input", () => {
     const pct = Number(envOpacitySlider.value);
@@ -377,7 +408,13 @@ export function renderOperatorShell(
     const debugCloseBtn =
       root.querySelector<HTMLButtonElement>(".debug-close-btn");
     const debugRunBtn = root.querySelector<HTMLButtonElement>(".debug-run-btn");
-    const debugStatusRow = root.querySelector<HTMLElement>(".debug-status-row");
+    const debugCameraBtn =
+      root.querySelector<HTMLButtonElement>(".debug-camera-btn");
+    const debugCameraStatus = root.querySelector<HTMLOutputElement>(
+      ".debug-camera-status",
+    );
+    const debugStatusRow =
+      root.querySelector<HTMLElement>(".debug-seed-status");
     const debugStatusText =
       root.querySelector<HTMLElement>(".debug-status-text");
     const debugSpinner = root.querySelector<HTMLElement>(".debug-spinner");
@@ -420,67 +457,113 @@ export function renderOperatorShell(
       }
     });
 
-    debugRunBtn?.addEventListener("click", async () => {
-      if (debugRunBtn.disabled) return;
-      debugRunBtn.disabled = true;
-      if (debugStatusRow) debugStatusRow.hidden = false;
-      if (debugSpinner) debugSpinner.hidden = false;
-      if (debugStatusText) {
-        debugStatusText.textContent = "Scanning IFC model elements...";
-      }
+    debugCameraBtn?.addEventListener(
+      "click",
+      () =>
+        void (async () => {
+          if (debugCameraBtn.disabled) return;
+          const pose = viewer.getCurrentCameraPose();
+          if (debugCameraStatus === null) return;
+          debugCameraStatus.hidden = false;
+          if (pose === undefined) {
+            debugCameraStatus.textContent =
+              "The viewer is not ready yet. Wait for the model to finish loading.";
+            return;
+          }
+          debugCameraBtn.disabled = true;
+          debugCameraStatus.textContent = "Saving default view...";
+          try {
+            await coordinator.updateDefaultCamera(pose);
+            viewer.setDefaultCamera(pose);
+            const position = pose.position
+              .map((value) => value.toFixed(2))
+              .join(", ");
+            const target = pose.target
+              .map((value) => value.toFixed(2))
+              .join(", ");
+            const fov =
+              pose.fov === undefined ? "n/a" : `${pose.fov.toFixed(1)}°`;
+            debugCameraStatus.textContent = `Default saved · Position ${position} · Target ${target} · FOV ${fov}`;
+            console.info(
+              "Default camera persisted for the current scene:",
+              pose,
+            );
+          } catch (error: unknown) {
+            debugCameraStatus.textContent = `Save failed: ${error instanceof Error ? error.message : String(error)}`;
+          } finally {
+            debugCameraBtn.disabled = false;
+          }
+        })(),
+    );
 
-      try {
-        const result = await viewer.extractApartmentSeeds(
-          (processed, total) => {
+    debugRunBtn?.addEventListener(
+      "click",
+      () =>
+        void (async () => {
+          if (debugRunBtn.disabled) return;
+          debugRunBtn.disabled = true;
+          if (debugStatusRow) debugStatusRow.hidden = false;
+          if (debugSpinner) debugSpinner.hidden = false;
+          if (debugStatusText) {
+            debugStatusText.textContent = "Scanning IFC model elements...";
+          }
+
+          try {
+            const result = await viewer.extractApartmentSeeds(
+              (processed, total) => {
+                if (debugStatusText) {
+                  debugStatusText.textContent =
+                    total > 0
+                      ? `Processing elements: ${String(processed)} / ${String(total)} (${String(Math.round((processed / total) * 100))}%)`
+                      : `Processing elements: ${String(processed)}...`;
+                }
+              },
+            );
+
+            // 1. Log to console as requested
+            console.log("=== EXTRACTED IFC APARTMENT SEEDS ===", result);
+
+            const totalFloors = Object.keys(result).length;
+            const totalUnits = Object.values(result).reduce(
+              (sum, arr) => sum + arr.length,
+              0,
+            );
+
+            lastGeneratedJson = JSON.stringify(result, null, 2);
+
+            // 2. Save / download JSON file automatically
+            const state = store.getState();
+            const bldgId = state.building.selectedId ?? "model";
+            triggerDownload(
+              lastGeneratedJson,
+              `apartment-seeds-${bldgId}.json`,
+            );
+
+            // 3. Display in UI panel
+            if (debugSpinner) debugSpinner.hidden = true;
             if (debugStatusText) {
-              debugStatusText.textContent =
-                total > 0
-                  ? `Processing elements: ${String(processed)} / ${String(total)} (${String(Math.round((processed / total) * 100))}%)`
-                  : `Processing elements: ${String(processed)}...`;
+              debugStatusText.textContent = `Done! Extracted ${String(totalUnits)} apartments across ${String(totalFloors)} floors. (Logged to console & saved JSON)`;
             }
-          },
-        );
-
-        // 1. Log to console as requested
-        console.log("=== EXTRACTED IFC APARTMENT SEEDS ===", result);
-
-        const totalFloors = Object.keys(result).length;
-        const totalUnits = Object.values(result).reduce(
-          (sum, arr) => sum + arr.length,
-          0,
-        );
-
-        lastGeneratedJson = JSON.stringify(result, null, 2);
-
-        // 2. Save / download JSON file automatically
-        const state = store.getState();
-        const bldgId = state.building.selectedId ?? "model";
-        triggerDownload(lastGeneratedJson, `apartment-seeds-${bldgId}.json`);
-
-        // 3. Display in UI panel
-        if (debugSpinner) debugSpinner.hidden = true;
-        if (debugStatusText) {
-          debugStatusText.textContent = `Done! Extracted ${String(totalUnits)} apartments across ${String(totalFloors)} floors. (Logged to console & saved JSON)`;
-        }
-        if (debugResultCount) {
-          debugResultCount.textContent = `${String(totalUnits)} apartments · ${String(totalFloors)} floors`;
-        }
-        if (debugPreview) {
-          debugPreview.textContent = lastGeneratedJson;
-        }
-        if (debugResultContainer) {
-          debugResultContainer.hidden = false;
-        }
-      } catch (err) {
-        console.error("Error extracting apartment seeds:", err);
-        if (debugSpinner) debugSpinner.hidden = true;
-        if (debugStatusText) {
-          debugStatusText.textContent = `Extraction failed: ${err instanceof Error ? err.message : String(err)}`;
-        }
-      } finally {
-        debugRunBtn.disabled = false;
-      }
-    });
+            if (debugResultCount) {
+              debugResultCount.textContent = `${String(totalUnits)} apartments · ${String(totalFloors)} floors`;
+            }
+            if (debugPreview) {
+              debugPreview.textContent = lastGeneratedJson;
+            }
+            if (debugResultContainer) {
+              debugResultContainer.hidden = false;
+            }
+          } catch (err) {
+            console.error("Error extracting apartment seeds:", err);
+            if (debugSpinner) debugSpinner.hidden = true;
+            if (debugStatusText) {
+              debugStatusText.textContent = `Extraction failed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          } finally {
+            debugRunBtn.disabled = false;
+          }
+        })(),
+    );
 
     debugCopyBtn?.addEventListener("click", () => {
       if (lastGeneratedJson.length === 0) return;
@@ -618,12 +701,27 @@ export function renderOperatorShell(
     }
 
     if (state.mode === "bim") {
-      renderBimPanel(panelContent, state);
+      renderBimPanel(
+        panelContent,
+        state,
+        (element) => void viewer.selectBimElement(element),
+      );
     } else if (state.mode === "units") {
       renderHouseholdPanel(
         panelContent,
         state,
-        (unitId) => void coordinator.selectUnit(unitId),
+        (storey) => void viewer.showStorey(storey, state.units.clipRatio),
+        (unitId) => {
+          void viewer.selectUnitVisual(unitId);
+          void coordinator.selectUnit(unitId);
+        },
+        (ratio) => void viewer.setUnitCutRatio(ratio),
+        {
+          canManage:
+            state.building.detail?.permissions?.manageUnits === true &&
+            state.building.detail.permissions.manageOccupancies,
+          openEditor: (unit, trigger) => householdEditor.open(unit, trigger),
+        },
       );
     }
 
@@ -635,13 +733,18 @@ export function renderOperatorShell(
         : formatBytes(state.viewer.loadedBytes, state.viewer.totalBytes);
     errorToast.hidden = state.error === undefined;
     errorToast.textContent = state.error ?? "";
-    requestAnimationFrame(() => viewer.resize());
+    const viewerLayoutKey = `${state.mode}:${String(popupWidth)}:${String(upperHeight)}`;
+    if (viewerLayoutKey !== lastViewerLayoutKey) {
+      lastViewerLayoutKey = viewerLayoutKey;
+      requestAnimationFrame(() => viewer.resize());
+    }
   };
 
   const unsubscribe = store.subscribe(update);
   update(store.getState());
   return async () => {
     unsubscribe();
+    householdEditor.dispose();
     await viewer.dispose();
     root.replaceChildren();
   };

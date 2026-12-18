@@ -1,11 +1,16 @@
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from bim_api.infrastructure.models import (
+    BimElementMetadataRecord,
+    BimIndexRecord,
     BuildingRecord,
     ModelRecord,
     ModelVersionRecord,
@@ -14,6 +19,8 @@ from bim_api.infrastructure.models import (
     PersonRecord,
     SceneVersionRecord,
     SiteRecord,
+    UnitBindingSetRecord,
+    UnitModelBindingRecord,
     UnitRecord,
     UserBuildingAccessRecord,
 )
@@ -22,14 +29,25 @@ from .authorization import Actor, AuthorizationService
 from .common import ApiError
 from .schemas import (
     AdminOccupancyView,
+    BimCatalogElementView,
+    BimCatalogView,
+    BimElementMetadataView,
+    BimElementRefView,
+    BimIndexStatusView,
     BuildingDetail,
     BuildingSummary,
+    CameraPoseInput,
     CreateBuildingRequest,
     CreateOccupancyRequest,
     CreateUnitRequest,
+    HouseholdIndexView,
+    HouseholdStoreyView,
+    HouseholdUnitView,
     OccupancyView,
     Page,
     SetupModelsRequest,
+    UnitBindingImportView,
+    UnitBindingIndexInput,
     UnitSummary,
     UpdateOccupancyRequest,
     UpdateUnitRequest,
@@ -84,7 +102,7 @@ class BuildingService:
         return Page(items=items, page=page, page_size=page_size, total=total)
 
     def get(self, session: Session, actor: Actor, building_id: str) -> BuildingDetail:
-        self.authorization.require_building_access(session, actor, building_id)
+        role = self.authorization.require_building_access(session, actor, building_id)
         row = session.execute(
             select(BuildingRecord, SiteRecord)
             .join(SiteRecord, SiteRecord.id == BuildingRecord.site_id)
@@ -106,6 +124,10 @@ class BuildingService:
             locale=site.locale,
             features=building.configuration.get("features", {}),
             active_model_version_id=active_version_id,
+            permissions={
+                "manageUnits": role == "facility_admin",
+                "manageOccupancies": role == "facility_admin",
+            },
         )
 
     def create(
@@ -175,6 +197,28 @@ class BuildingService:
 
         # Delete related records
         session.query(OccupancyRecord).filter(OccupancyRecord.building_id == building_id).delete()
+        model_version_ids = session.scalars(
+            select(ModelVersionRecord.id)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(ModelRecord.building_id == building_id)
+        ).all()
+        binding_set_ids = session.scalars(
+            select(UnitBindingSetRecord.id).where(
+                UnitBindingSetRecord.model_version_id.in_(model_version_ids)
+            )
+        ).all()
+        session.query(UnitModelBindingRecord).filter(
+            UnitModelBindingRecord.binding_set_id.in_(binding_set_ids)
+        ).delete(synchronize_session=False)
+        session.query(UnitBindingSetRecord).filter(
+            UnitBindingSetRecord.id.in_(binding_set_ids)
+        ).delete(synchronize_session=False)
+        session.query(BimElementMetadataRecord).filter(
+            BimElementMetadataRecord.model_version_id.in_(model_version_ids)
+        ).delete(synchronize_session=False)
+        session.query(BimIndexRecord).filter(
+            BimIndexRecord.model_version_id.in_(model_version_ids)
+        ).delete(synchronize_session=False)
         session.query(UnitRecord).filter(UnitRecord.building_id == building_id).delete()
         session.query(SceneVersionRecord).filter(
             SceneVersionRecord.building_id == building_id
@@ -227,6 +271,329 @@ class ModelService:
             raise ApiError(404, "active_scene_not_found", "No active scene is available")
         return version.manifest
 
+    def get_bim_index_status(
+        self, session: Session, actor: Actor, building_id: str
+    ) -> BimIndexStatusView:
+        self.authorization.require_building_access(session, actor, building_id)
+        version = self._active_model_version(session, building_id)
+        if version is None:
+            return BimIndexStatusView(status="missing", element_count=0)
+        index = session.get(BimIndexRecord, version.id)
+        if index is None:
+            return BimIndexStatusView(status="missing", element_count=0)
+        return BimIndexStatusView(
+            status=index.status,
+            schema_version=index.schema_version,
+            extractor_version=index.extractor_version,
+            source_hash=index.source_hash,
+            element_count=index.element_count,
+            generated_at=(iso_utc(index.generated_at) if index.generated_at is not None else None),
+            error=index.error,
+        )
+
+    def get_bim_catalog(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        model_version_id: str,
+    ) -> BimCatalogView:
+        self._require_model_version(session, actor, building_id, model_version_id)
+        index = session.get(BimIndexRecord, model_version_id)
+        if index is None or index.status != "ready":
+            raise ApiError(404, "bim_index_not_ready", "BIM metadata index is not ready")
+        rows = session.execute(
+            select(
+                BimElementMetadataRecord.layer_id,
+                BimElementMetadataRecord.model_local_id,
+                BimElementMetadataRecord.global_id,
+                BimElementMetadataRecord.category,
+                BimElementMetadataRecord.title,
+                BimElementMetadataRecord.box,
+            )
+            .where(BimElementMetadataRecord.model_version_id == model_version_id)
+            .order_by(
+                BimElementMetadataRecord.category,
+                BimElementMetadataRecord.title,
+                BimElementMetadataRecord.model_local_id,
+            )
+        ).all()
+        return BimCatalogView(
+            schema_version=index.schema_version,
+            model_version_id=model_version_id,
+            source_hash=index.source_hash,
+            elements=[
+                BimCatalogElementView(
+                    layer_id=row.layer_id,
+                    ref=BimElementRefView(
+                        model_version_id=model_version_id,
+                        model_local_id=row.model_local_id,
+                        global_id=row.global_id,
+                    ),
+                    title=row.title,
+                    category=row.category,
+                    box=row.box,
+                )
+                for row in rows
+            ],
+        )
+
+    def get_bim_element(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        model_version_id: str,
+        model_local_id: int,
+    ) -> BimElementMetadataView:
+        self._require_model_version(session, actor, building_id, model_version_id)
+        index = session.get(BimIndexRecord, model_version_id)
+        if index is None or index.status != "ready":
+            raise ApiError(404, "bim_index_not_ready", "BIM metadata index is not ready")
+        row = session.get(
+            BimElementMetadataRecord,
+            {"model_version_id": model_version_id, "model_local_id": model_local_id},
+        )
+        if row is None:
+            raise ApiError(404, "bim_element_not_found", "BIM element was not found")
+        element = BimCatalogElementView(
+            layer_id=row.layer_id,
+            ref=BimElementRefView(
+                model_version_id=model_version_id,
+                model_local_id=row.model_local_id,
+                global_id=row.global_id,
+            ),
+            title=row.title,
+            category=row.category,
+            box=row.box,
+        )
+        return BimElementMetadataView(element=element, raw_data=row.raw_data)
+
+    def import_bim_index_file(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        source_path: Path,
+        source_hash: str,
+        extractor_version: str,
+        layer_id: str = "layer-ifc-fragments",
+    ) -> BimIndexStatusView:
+        role = self.authorization.require_building_access(session, actor, building_id)
+        if role != "facility_admin":
+            raise ApiError(403, "forbidden", "Only facility administrators can build BIM indexes")
+        version = self._active_model_version(session, building_id)
+        if version is None:
+            raise ApiError(404, "active_model_not_found", "No active model is available")
+        if version.source_hash != source_hash:
+            raise ApiError(
+                409, "bim_index_source_mismatch", "BIM index does not match the active model"
+            )
+
+        session.execute(
+            delete(BimElementMetadataRecord).where(
+                BimElementMetadataRecord.model_version_id == version.id
+            )
+        )
+        session.execute(delete(BimIndexRecord).where(BimIndexRecord.model_version_id == version.id))
+        index = BimIndexRecord(
+            model_version_id=version.id,
+            schema_version="1.0",
+            extractor_version=extractor_version,
+            source_hash=source_hash,
+            status="building",
+            element_count=0,
+        )
+        session.add(index)
+        session.commit()
+
+        count = 0
+        batch: list[dict[str, Any]] = []
+        insert_stmt = sqlite_insert(BimElementMetadataRecord).on_conflict_do_nothing(
+            index_elements=["model_version_id", "model_local_id"]
+        )
+        try:
+            with source_path.open("r", encoding="utf-8") as stream:
+                for line_number, line in enumerate(stream, start=1):
+                    if not line.strip():
+                        continue
+                    payload = json.loads(line)
+                    raw_data = payload.get("rawData")
+                    model_local_id = payload.get("modelLocalId")
+                    if not isinstance(raw_data, dict) or not isinstance(model_local_id, int):
+                        raise ValueError(f"Invalid BIM index row at line {line_number}")
+                    batch.append(
+                        {
+                            "model_version_id": version.id,
+                            "model_local_id": model_local_id,
+                            "layer_id": layer_id,
+                            "global_id": payload.get("globalId"),
+                            "category": str(payload.get("category") or "Uncategorized")[:100],
+                            "title": str(payload.get("title") or f"Element {model_local_id}")[:500],
+                            "box": payload.get("box"),
+                            "raw_data": raw_data,
+                        }
+                    )
+                    if len(batch) >= 5000:
+                        session.execute(insert_stmt, batch)
+                        count += len(batch)
+                        batch.clear()
+                        index.element_count = count
+                        session.commit()
+                if batch:
+                    session.execute(insert_stmt, batch)
+                    count += len(batch)
+                    batch.clear()
+
+            index = session.get(BimIndexRecord, version.id)
+            if index is None:
+                raise ValueError("BIM index state was removed during import")
+            actual_count = (
+                session.scalar(
+                    select(func.count())
+                    .select_from(BimElementMetadataRecord)
+                    .where(BimElementMetadataRecord.model_version_id == version.id)
+                )
+                or count
+            )
+            index.status = "ready"
+            index.element_count = actual_count
+            index.generated_at = datetime.now(UTC)
+            index.error = None
+            descriptor = self._bim_index_descriptor(building_id, version, index)
+            model_manifest = dict(version.manifest)
+            model_manifest["bimIndex"] = descriptor
+            version.manifest = model_manifest
+            scene = session.scalar(
+                select(SceneVersionRecord).where(
+                    SceneVersionRecord.building_id == building_id,
+                    SceneVersionRecord.status == "active",
+                )
+            )
+            if scene is not None:
+                scene_manifest = dict(scene.manifest)
+                scene_manifest["bimIndex"] = descriptor
+                scene.manifest = scene_manifest
+            session.commit()
+            return self.get_bim_index_status(session, actor, building_id)
+        except Exception as exc:
+            session.rollback()
+            session.execute(
+                delete(BimElementMetadataRecord).where(
+                    BimElementMetadataRecord.model_version_id == version.id
+                )
+            )
+            failed = session.get(BimIndexRecord, version.id)
+            if failed is None:
+                failed = BimIndexRecord(
+                    model_version_id=version.id,
+                    schema_version="1.0",
+                    extractor_version=extractor_version,
+                    source_hash=source_hash,
+                    status="failed",
+                    element_count=0,
+                )
+                session.add(failed)
+            failed.status = "failed"
+            failed.element_count = 0
+            failed.error = str(exc)[:500]
+            session.commit()
+            raise ApiError(
+                422, "bim_index_import_failed", "Failed to import BIM metadata index"
+            ) from exc
+
+    @staticmethod
+    def _active_model_version(session: Session, building_id: str) -> ModelVersionRecord | None:
+        return session.scalar(
+            select(ModelVersionRecord)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(
+                ModelRecord.building_id == building_id,
+                ModelVersionRecord.status == "active",
+            )
+        )
+
+    def _require_model_version(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        model_version_id: str,
+    ) -> ModelVersionRecord:
+        self.authorization.require_building_access(session, actor, building_id)
+        version = session.scalar(
+            select(ModelVersionRecord)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(
+                ModelRecord.building_id == building_id,
+                ModelVersionRecord.id == model_version_id,
+            )
+        )
+        if version is None:
+            raise ApiError(404, "model_version_not_found", "Model version was not found")
+        return version
+
+    @staticmethod
+    def _bim_index_descriptor(
+        building_id: str, version: ModelVersionRecord, index: BimIndexRecord
+    ) -> dict[str, Any]:
+        base = f"/buildings/{building_id}/models/{version.id}/bim-index"
+        return {
+            "schemaVersion": "1.0",
+            "modelVersionId": version.id,
+            "sourceHash": index.source_hash,
+            "elementCount": index.element_count,
+            "catalogUrl": f"{base}/catalog",
+            "elementUrlTemplate": f"{base}/elements/{{localId}}",
+        }
+
+    def update_default_camera(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        payload: CameraPoseInput,
+    ) -> dict[str, object]:
+        role = self.authorization.require_building_access(session, actor, building_id)
+        if role != "facility_admin":
+            raise ApiError(
+                403,
+                "forbidden",
+                "Only facility administrators can update the default camera",
+            )
+
+        scene_version = session.scalar(
+            select(SceneVersionRecord).where(
+                SceneVersionRecord.building_id == building_id,
+                SceneVersionRecord.status == "active",
+            )
+        )
+        if scene_version is None:
+            raise ApiError(404, "active_scene_not_found", "No active scene is available")
+
+        camera = payload.model_dump(by_alias=True, exclude_none=True, mode="json")
+        scene_manifest = dict(scene_version.manifest)
+        scene_settings = dict(scene_manifest.get("settings", {}))
+        scene_settings["defaultCamera"] = camera
+        scene_manifest["settings"] = scene_settings
+        scene_version.manifest = scene_manifest
+
+        model_version = session.scalar(
+            select(ModelVersionRecord)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(
+                ModelRecord.building_id == building_id,
+                ModelVersionRecord.status == "active",
+            )
+        )
+        if model_version is not None:
+            model_manifest = dict(model_version.manifest)
+            model_manifest["defaultCamera"] = camera
+            model_version.manifest = model_manifest
+
+        session.commit()
+        return scene_manifest
+
     def setup_models(
         self, session: Session, actor: Actor, building_id: str, payload: SetupModelsRequest
     ) -> dict[str, Any]:
@@ -258,6 +625,11 @@ class ModelService:
         ).all()
         for mv in existing_model_versions:
             mv.status = "retired"
+            binding_sets = session.scalars(
+                select(UnitBindingSetRecord).where(UnitBindingSetRecord.model_version_id == mv.id)
+            ).all()
+            for binding_set in binding_sets:
+                binding_set.status = "retired"
 
         existing_scene_versions = session.scalars(
             select(SceneVersionRecord).where(SceneVersionRecord.building_id == building_id)
@@ -324,6 +696,55 @@ class ModelService:
             activated_at=now,
         )
         session.add(model_version)
+
+        binding_set_id: str | None = None
+        binding_index = payload.unit_binding_index
+        if binding_index is not None and binding_index.bindings:
+            units = session.scalars(
+                select(UnitRecord).where(UnitRecord.building_id == building_id)
+            ).all()
+            units_by_code = {unit.code.strip().upper(): unit for unit in units}
+            matched_unit_ids: set[str] = set()
+            binding_records: list[UnitModelBindingRecord] = []
+            candidate_binding_set_id = str(uuid4())
+            for seed in binding_index.bindings:
+                unit = units_by_code.get(seed.apartment_code.strip().upper())
+                if unit is None:
+                    continue
+                matched_unit_ids.add(unit.id)
+                if unit.area is None and seed.area is not None:
+                    unit.area = seed.area
+                binding_records.append(
+                    UnitModelBindingRecord(
+                        id=str(uuid4()),
+                        binding_set_id=candidate_binding_set_id,
+                        unit_id=unit.id,
+                        layer_id="layer-ifc-fragments",
+                        model_local_id=seed.express_id,
+                        global_id=seed.global_id,
+                        category=seed.category,
+                    )
+                )
+
+            if binding_records:
+                binding_set_id = candidate_binding_set_id
+                coverage = len(matched_unit_ids) / len(units) if units else 0.0
+                session.add(
+                    UnitBindingSetRecord(
+                        id=binding_set_id,
+                        model_version_id=model_version_id,
+                        source_hash=binding_index.source_hash,
+                        status="active",
+                        coverage=coverage,
+                        created_at=now,
+                    )
+                )
+                session.add_all(binding_records)
+                model_manifest["capabilities"] = [
+                    "bim",
+                    "properties",
+                    "unitBindings",
+                ]
 
         scene_manifest: dict[str, Any] = {
             "schemaVersion": "2.0",
@@ -447,6 +868,9 @@ class ModelService:
             },
         }
 
+        if binding_set_id is not None:
+            scene_manifest["unitBindingSetId"] = binding_set_id
+
         scene_version = SceneVersionRecord(
             id=scene_version_id,
             building_id=building_id,
@@ -461,6 +885,119 @@ class ModelService:
         session.commit()
 
         return scene_manifest
+
+    def import_unit_bindings(
+        self,
+        session: Session,
+        actor: Actor,
+        building_id: str,
+        payload: UnitBindingIndexInput,
+    ) -> UnitBindingImportView:
+        role = self.authorization.require_building_access(session, actor, building_id)
+        if role != "facility_admin":
+            raise ApiError(
+                403,
+                "forbidden",
+                "Only facility administrators can import unit bindings",
+            )
+
+        model_version = session.scalar(
+            select(ModelVersionRecord)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(
+                ModelRecord.building_id == building_id,
+                ModelVersionRecord.status == "active",
+            )
+        )
+        if model_version is None:
+            raise ApiError(404, "active_model_not_found", "No active model is available")
+
+        units = session.scalars(
+            select(UnitRecord).where(UnitRecord.building_id == building_id)
+        ).all()
+        units_by_code = {unit.code.strip().upper(): unit for unit in units}
+        binding_set_id = str(uuid4())
+        matched_unit_ids: set[str] = set()
+        unmatched_codes: set[str] = set()
+        bindings: list[UnitModelBindingRecord] = []
+
+        for seed in payload.bindings:
+            unit = units_by_code.get(seed.apartment_code.strip().upper())
+            if unit is None:
+                unmatched_codes.add(seed.apartment_code)
+                continue
+            matched_unit_ids.add(unit.id)
+            if unit.area is None and seed.area is not None:
+                unit.area = seed.area
+            bindings.append(
+                UnitModelBindingRecord(
+                    id=str(uuid4()),
+                    binding_set_id=binding_set_id,
+                    unit_id=unit.id,
+                    layer_id="layer-ifc-fragments",
+                    model_local_id=seed.express_id,
+                    global_id=seed.global_id,
+                    category=seed.category,
+                )
+            )
+
+        if not bindings:
+            raise ApiError(
+                422,
+                "unit_bindings_unmatched",
+                "The binding index did not match any apartment codes in this building",
+            )
+
+        active_sets = session.scalars(
+            select(UnitBindingSetRecord).where(
+                UnitBindingSetRecord.model_version_id == model_version.id,
+                UnitBindingSetRecord.status == "active",
+            )
+        ).all()
+        for active_set in active_sets:
+            active_set.status = "retired"
+        session.flush()
+
+        coverage = len(matched_unit_ids) / len(units) if units else 0.0
+        session.add(
+            UnitBindingSetRecord(
+                id=binding_set_id,
+                model_version_id=model_version.id,
+                source_hash=payload.source_hash,
+                status="active",
+                coverage=coverage,
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.add_all(bindings)
+
+        model_manifest = dict(model_version.manifest)
+        capabilities = list(model_manifest.get("capabilities", []))
+        if "unitBindings" not in capabilities:
+            capabilities.append("unitBindings")
+        model_manifest["capabilities"] = capabilities
+        model_version.manifest = model_manifest
+
+        scene_version = session.scalar(
+            select(SceneVersionRecord).where(
+                SceneVersionRecord.building_id == building_id,
+                SceneVersionRecord.status == "active",
+            )
+        )
+        if scene_version is not None:
+            scene_manifest = dict(scene_version.manifest)
+            scene_manifest["unitBindingSetId"] = binding_set_id
+            scene_version.manifest = scene_manifest
+
+        session.commit()
+        return UnitBindingImportView(
+            binding_set_id=binding_set_id,
+            matched_unit_count=len(matched_unit_ids),
+            binding_count=len(bindings),
+            total_unit_count=len(units),
+            coverage=coverage,
+            unmatched_apartment_codes=sorted(unmatched_codes),
+        )
 
 
 class UnitService:
@@ -509,6 +1046,96 @@ class UnitService:
             for record in records
         ]
         return Page(items=items, page=page, page_size=page_size, total=total)
+
+    def household_index(
+        self, session: Session, actor: Actor, building_id: str
+    ) -> HouseholdIndexView:
+        self.authorization.require_building_access(session, actor, building_id)
+        model_version_id = session.scalar(
+            select(ModelVersionRecord.id)
+            .join(ModelRecord, ModelRecord.id == ModelVersionRecord.model_id)
+            .where(
+                ModelRecord.building_id == building_id,
+                ModelVersionRecord.status == "active",
+            )
+        )
+        binding_set = None
+        if model_version_id is not None:
+            binding_set = session.scalar(
+                select(UnitBindingSetRecord).where(
+                    UnitBindingSetRecord.model_version_id == model_version_id,
+                    UnitBindingSetRecord.status == "active",
+                )
+            )
+
+        bindings_by_unit: dict[str, list[UnitModelBindingRecord]] = {}
+        if binding_set is not None:
+            binding_records = session.scalars(
+                select(UnitModelBindingRecord)
+                .where(UnitModelBindingRecord.binding_set_id == binding_set.id)
+                .order_by(UnitModelBindingRecord.model_local_id)
+            ).all()
+            for binding in binding_records:
+                bindings_by_unit.setdefault(binding.unit_id, []).append(binding)
+
+        units = session.scalars(
+            select(UnitRecord)
+            .where(UnitRecord.building_id == building_id, UnitRecord.status == "active")
+            .order_by(UnitRecord.storey_code, UnitRecord.code)
+        ).all()
+        units_by_storey: dict[str, list[HouseholdUnitView]] = {}
+        for unit in units:
+            bindings = bindings_by_unit.get(unit.id, [])
+            layer_id = bindings[0].layer_id if bindings else None
+            units_by_storey.setdefault(unit.storey_code, []).append(
+                HouseholdUnitView(
+                    id=unit.id,
+                    building_id=unit.building_id,
+                    code=unit.code,
+                    display_name=unit.display_name,
+                    unit_type=unit.unit_type,
+                    storey_code=unit.storey_code,
+                    status=unit.status,
+                    address=unit.address,
+                    area=unit.area,
+                    owner=unit.owner,
+                    certificate_number=unit.certificate_number,
+                    ownership_term=unit.ownership_term,
+                    layer_id=layer_id,
+                    model_local_ids=[binding.model_local_id for binding in bindings],
+                    global_ids=[
+                        binding.global_id for binding in bindings if binding.global_id is not None
+                    ],
+                )
+            )
+
+        def storey_sort_key(code: str) -> tuple[int, int | str]:
+            digits = "".join(character for character in code if character.isdigit())
+            if digits:
+                basement = code.strip().upper().startswith("B")
+                number = int(digits)
+                return (0, -number if basement else number)
+            return (1, code.casefold())
+
+        storeys = []
+        for code in sorted(units_by_storey, key=storey_sort_key):
+            storey_units = units_by_storey[code]
+            storeys.append(
+                HouseholdStoreyView(
+                    code=code,
+                    label=f"Floor {code.removeprefix('L')}",
+                    unit_count=len(storey_units),
+                    bound_unit_count=sum(1 for unit in storey_units if unit.model_local_ids),
+                    units=storey_units,
+                )
+            )
+        return HouseholdIndexView(
+            building_id=building_id,
+            model_version_id=model_version_id,
+            binding_set_id=binding_set.id if binding_set is not None else None,
+            coverage=binding_set.coverage if binding_set is not None else 0.0,
+            storeys=storeys,
+        )
 
     def create(
         self, session: Session, actor: Actor, building_id: str, payload: CreateUnitRequest
@@ -608,17 +1235,17 @@ class UnitService:
             unit.storey_code = payload.storey_code.strip().upper()
         if payload.status is not None:
             unit.status = payload.status
-        if payload.address is not None:
+        if "address" in payload.model_fields_set:
             unit.address = payload.address.strip() if payload.address else None
-        if payload.area is not None:
+        if "area" in payload.model_fields_set:
             unit.area = payload.area
-        if payload.owner is not None:
+        if "owner" in payload.model_fields_set:
             unit.owner = payload.owner.strip() if payload.owner else None
-        if payload.certificate_number is not None:
+        if "certificate_number" in payload.model_fields_set:
             unit.certificate_number = (
                 payload.certificate_number.strip() if payload.certificate_number else None
             )
-        if payload.ownership_term is not None:
+        if "ownership_term" in payload.model_fields_set:
             unit.ownership_term = payload.ownership_term.strip() if payload.ownership_term else None
 
         session.commit()
@@ -652,6 +1279,9 @@ class UnitService:
 
         session.query(OccupancyRecord).filter(
             OccupancyRecord.building_id == building_id, OccupancyRecord.unit_id == unit_id
+        ).delete()
+        session.query(UnitModelBindingRecord).filter(
+            UnitModelBindingRecord.unit_id == unit_id
         ).delete()
         session.delete(unit)
         session.commit()
@@ -835,22 +1465,22 @@ class UnitService:
         if person is not None:
             if payload.display_name is not None:
                 person.display_name = payload.display_name.strip()
-            if payload.email is not None:
+            if "email" in payload.model_fields_set:
                 person.email = payload.email.strip() if payload.email else None
-            if payload.phone is not None:
+            if "phone" in payload.model_fields_set:
                 person.phone = payload.phone.strip() if payload.phone else None
-            if payload.citizen_id is not None:
+            if "citizen_id" in payload.model_fields_set:
                 person.citizen_id = payload.citizen_id.strip() if payload.citizen_id else None
-            if payload.date_of_birth is not None:
+            if "date_of_birth" in payload.model_fields_set:
                 person.date_of_birth = (
                     payload.date_of_birth.strip() if payload.date_of_birth else None
                 )
-            if payload.gender is not None:
+            if "gender" in payload.model_fields_set:
                 person.gender = payload.gender.strip() if payload.gender else None
 
         if payload.relationship_type is not None:
             occupancy.relationship_type = payload.relationship_type
-        if payload.residence_type is not None:
+        if "residence_type" in payload.model_fields_set:
             occupancy.residence_type = (
                 payload.residence_type.strip() if payload.residence_type else None
             )
@@ -858,7 +1488,7 @@ class UnitService:
             occupancy.status = payload.status
         if payload.starts_at is not None:
             occupancy.starts_at = parse_datetime(payload.starts_at)
-        if payload.ends_at is not None:
+        if "ends_at" in payload.model_fields_set:
             occupancy.ends_at = parse_datetime(payload.ends_at) if payload.ends_at else None
 
         session.commit()
